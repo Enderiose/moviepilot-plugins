@@ -58,7 +58,7 @@ https://github.com/Enderiose/moviepilot-plugins
 | `SubscribeStatistic` | 订阅下载统计 | 1.6 | thsrite | [thsrite](https://github.com/thsrite) |
 | `TorrentTransfer` | 自动转移做种 | 1.10.3 | jxxghp | [jxxghp](https://github.com/jxxghp) |
 | `TorrentTransferEnhanced` | 转移做种增强 | 0.1 | jxxghp,cancelpt | [cancelpt](https://github.com/cancelpt) |
-| `TrendingShow` | 流行趋势轮播 | 1.3 | jxxghp | [jxxghp](https://github.com/jxxghp) |
+| `TrendingShow` | 流行趋势轮播（本地增强） | 1.4 | jxxghp | [jxxghp](https://github.com/jxxghp) |
 | `WeWorkIPPW` | 企微配置IPpw版 | 2.4.2 | suraxiuxiu | [MoviePilot-Plugins](https://github.com/suraxiuxiu/MoviePilot-Plugins) |
 
 ## 目录结构
@@ -72,6 +72,24 @@ moviepilot-plugins/
 ```
 
 与上游 `jxxghp/MoviePilot-Plugins` 保持同构，便于直接当第三方仓库使用。
+
+## 本地增强的插件
+
+| 插件 ID | 原版 | 增强内容 |
+|---|---|---|
+| `TrendingShow` | 1.3 | **请求重试 + 离线回退**：TMDB 接口不可达时，用插件数据目录（`/config/plugins/TrendingShow/`）里保存的上一次成功数据渲染仪表板，避免整块变成「无数据」。新增配置：回退开关 / 重试次数（0~5）/ 缓存有效期（天，0=永不过期）。 |
+
+### 为什么需要它
+
+MoviePilot 的 TMDB 请求最终会失败在代理链路上（`PROXY_HOST` 指向旁路由的 Clash）。
+当旁路由容器短暂不可用（如 macvlan 转发劣化、Clash 重载、节点抖动）时，
+原版插件会直接吞掉异常并返回空列表 → 仪表板显示「无数据」，只能等下次刷新碰运气。
+
+本版本把「取数失败」与「确实没有数据」区分开：失败时回退缓存，并在日志里留下
+`TMDB 连续 N 次不可达，回退到 <时间> 的缓存数据` 记录，便于事后定位。
+
+> 该插件与 MoviePilot 内置的同名插件 ID 相同，安装后会**覆盖内置版本**。
+> 容器重建（`docker compose up` / 换镜像）后需重新安装，或把源码一并 vendor 进镜像。
 
 ## 版本与更新
 

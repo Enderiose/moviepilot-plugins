@@ -1,19 +1,27 @@
 import re
-from typing import List, Tuple, Dict, Any, Optional
+import threading
+import time
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
 
-from app.chain.tmdb import TmdbChain
+import requests
+
+from app.core.config import settings
+from app.core.context import MediaInfo
+from app.log import logger
 from app.plugins import _PluginBase
+from app.schemas.types import MediaType
 
 
 class TrendingShow(_PluginBase):
     # 插件名称
     plugin_name = "流行趋势轮播"
     # 插件描述
-    plugin_desc = "在仪表板中显示流行趋势海报轮播图。"
+    plugin_desc = "在仪表板中显示流行趋势海报轮播图。TMDB 不可达时自动回退到上一次成功获取的数据，不再显示「无数据」。"
     # 插件图标
     plugin_icon = "TrendingShow.jpg"
     # 插件版本
-    plugin_version = "1.3"
+    plugin_version = "1.4"
     # 插件作者
     plugin_author = "jxxghp"
     # 作者主页
@@ -28,11 +36,166 @@ class TrendingShow(_PluginBase):
     _enable: bool = False
     _small_dev_size: str = "small"
     _big_dev_size: str = "large"
+    # 离线回退
+    _stale_fallback: bool = True
+    # 失败重试次数（不含首次）
+    _retry_times: int = 2
+    # 回退缓存有效期（天），0 = 永不过期
+    _cache_days: int = 30
+
+    # 缓存键
+    _CACHE_KEY = "trending_cache"
+    # 请求超时（秒）
+    _TIMEOUT = 20
+    # 重试间隔（秒）
+    _RETRY_DELAY = 1.5
+    # 取数锁：仪表板可能被多个客户端并发刷新
+    _fetch_lock = threading.Lock()
 
     def init_plugin(self, config: dict = None):
-        self._enable = config.get("enable")
+        config = config or {}
+        self._enable = config.get("enable") or False
         self._small_dev_size = config.get("small_dev_size") or "small"
         self._big_dev_size = config.get("big_dev_size") or "large"
+        self._stale_fallback = config.get("stale_fallback", True)
+        self._retry_times = self._to_int(config.get("retry_times"), 2, 0, 5)
+        self._cache_days = self._to_int(config.get("cache_days"), 30, 0, 3650)
+
+    @staticmethod
+    def _to_int(value: Any, default: int, minimum: int, maximum: int) -> int:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(minimum, min(maximum, number))
+
+    # ------------------------------------------------------------------ 取数
+
+    @staticmethod
+    def _trending_url() -> str:
+        """
+        拼 TMDB 流行趋势接口地址，兼容用户把 TMDB_API_DOMAIN 配成完整 URL 的情况。
+        """
+        domain = (settings.TMDB_API_DOMAIN or "api.themoviedb.org").strip()
+        if domain.startswith("http://") or domain.startswith("https://"):
+            return f"{domain.rstrip('/')}/3/trending/all/week"
+        return f"https://{domain.rstrip('/')}/3/trending/all/week"
+
+    def _request_trending(self) -> Optional[List[dict]]:
+        """
+        请求一次 TMDB 趋势接口。
+        :return: 原始 dict 列表；失败返回 None
+        """
+        params = {
+            "api_key": settings.TMDB_API_KEY,
+            "language": settings.TMDB_LOCALE or "zh-CN",
+            "page": 1,
+        }
+        headers = {"User-Agent": getattr(settings, "NORMAL_USER_AGENT", None) or "MoviePilot"}
+        try:
+            resp = requests.get(
+                self._trending_url(),
+                params=params,
+                proxies=settings.PROXY or None,
+                timeout=self._TIMEOUT,
+                headers=headers,
+                verify=False,
+            )
+        except Exception as err:
+            logger.warn(f"【TrendingShow】请求 TMDB 失败：{err!r}")
+            return None
+
+        status = getattr(resp, "status_code", None)
+        if status != 200:
+            logger.warn(f"【TrendingShow】TMDB 返回异常状态码：{status}")
+            return None
+        try:
+            data = resp.json()
+        except Exception as err:
+            logger.warn(f"【TrendingShow】TMDB 响应不是合法 JSON：{err!r}")
+            return None
+
+        items = (data or {}).get("results") or []
+        return items or None
+
+    def _fetch_items(self) -> Tuple[Optional[List[dict]], bool]:
+        """
+        取趋势数据，失败时按配置回退到上一次成功的缓存。
+        :return: (items, from_cache)
+        """
+        attempts = max(0, self._retry_times) + 1
+        for attempt in range(attempts):
+            items = self._request_trending()
+            if items:
+                self._save_cache(items)
+                return items, False
+            if attempt < attempts - 1:
+                time.sleep(self._RETRY_DELAY)
+
+        # 全部失败 → 回退缓存
+        if self._stale_fallback:
+            cached = self._load_cache()
+            if cached:
+                logger.warn(
+                    f"【TrendingShow】TMDB 连续 {attempts} 次不可达，"
+                    f"回退到 {cached['ts_text']} 的缓存数据（{len(cached['items'])} 条）"
+                )
+                return cached["items"], True
+        return None, False
+
+    # ------------------------------------------------------------------ 缓存
+
+    def _save_cache(self, items: List[dict]):
+        try:
+            self.save_data(self._CACHE_KEY, {"ts": int(time.time()), "items": items})
+        except Exception as err:
+            logger.warn(f"【TrendingShow】写入缓存失败：{err!r}")
+
+    def _load_cache(self) -> Optional[dict]:
+        try:
+            cache = self.get_data(self._CACHE_KEY)
+        except Exception as err:
+            logger.warn(f"【TrendingShow】读取缓存失败：{err!r}")
+            return None
+        if not cache or not isinstance(cache, dict):
+            return None
+        items = cache.get("items") or []
+        if not items:
+            return None
+
+        ts = int(cache.get("ts") or 0)
+        if self._cache_days and ts:
+            age_days = (time.time() - ts) / 86400
+            if age_days > self._cache_days:
+                logger.warn(
+                    f"【TrendingShow】缓存已过期（{age_days:.1f} 天 > 上限 {self._cache_days} 天），不再使用"
+                )
+                return None
+        try:
+            ts_text = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "未知时间"
+        except (ValueError, OSError):
+            ts_text = "未知时间"
+        return {"ts": ts, "ts_text": ts_text, "items": items}
+
+    @staticmethod
+    def _to_medias(items: Optional[List[dict]]) -> List[MediaInfo]:
+        medias: List[MediaInfo] = []
+        for info in items or []:
+            if not isinstance(info, dict):
+                continue
+            media_type = info.get("media_type")
+            if media_type not in ("movie", "tv"):
+                continue
+            data = dict(info)
+            data["media_type"] = MediaType.MOVIE if media_type == "movie" else MediaType.TV
+            try:
+                medias.append(MediaInfo(tmdb_info=data))
+            except Exception as err:
+                logger.debug(f"【TrendingShow】跳过无法解析的条目：{err!r}")
+                continue
+        return medias
+
+    # ------------------------------------------------------------------ 插件接口
 
     @staticmethod
     def get_command() -> List[Dict[str, Any]]:
@@ -114,13 +277,102 @@ class TrendingShow(_PluginBase):
                                 ]
                             }
                         ]
+                    },
+                    {
+                        'component': 'VRow',
+                        'content': [
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 4
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VSwitch',
+                                        'props': {
+                                            'model': 'stale_fallback',
+                                            'label': 'TMDB 不可达时回退旧数据',
+                                            'hint': '关闭后行为与内置版一致：取不到就显示「无数据」',
+                                            'persistent-hint': True,
+                                        }
+                                    }
+                                ]
+                            }, {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 4
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VTextField',
+                                        'props': {
+                                            'model': 'retry_times',
+                                            'label': '失败重试次数',
+                                            'type': 'number',
+                                            'min': 0,
+                                            'max': 5,
+                                            'hint': '0~5，每次重试间隔 1.5 秒',
+                                            'persistent-hint': True,
+                                        }
+                                    }
+                                ]
+                            }, {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 4
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VTextField',
+                                        'props': {
+                                            'model': 'cache_days',
+                                            'label': '回退缓存有效期（天）',
+                                            'type': 'number',
+                                            'min': 0,
+                                            'max': 3650,
+                                            'hint': '0 表示永不过期',
+                                            'persistent-hint': True,
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        'component': 'VRow',
+                        'content': [
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VAlert',
+                                        'props': {
+                                            'type': 'info',
+                                            'variant': 'tonal',
+                                            'text': '本版本在原始插件基础上增加了「请求重试 + 离线回退」：'
+                                                    'TMDB 接口不可达时，用插件数据目录中保存的上一次成功数据渲染仪表板，'
+                                                    '避免轮播区域整块变成「无数据」。'
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
                     }
                 ]
             }
         ], {
             "enable": self._enable,
             "small_dev_size": self._small_dev_size,
-            "big_dev_size": self._big_dev_size
+            "big_dev_size": self._big_dev_size,
+            "stale_fallback": self._stale_fallback,
+            "retry_times": self._retry_times,
+            "cache_days": self._cache_days,
         }
 
     def get_page(self) -> List[dict]:
@@ -158,8 +410,12 @@ class TrendingShow(_PluginBase):
         attrs = {
             "border": False
         }
-        # 获取流行越势数据
-        medias = TmdbChain().tmdb_trending()
+
+        # 获取流行趋势数据（含重试 + 离线回退）
+        with self._fetch_lock:
+            items, from_cache = self._fetch_items()
+        medias = self._to_medias(items)
+
         if not medias:
             elements = [
                 {
