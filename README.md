@@ -29,7 +29,7 @@ https://github.com/Enderiose/moviepilot-plugins
 | `AdaptiveIntroSkip` | 自适应IntroSkip | 1.7.8 | honue | [honue](https://github.com/honue) |
 | `AutoBackup` | 自动备份 | 2.1.4 | thsrite | [thsrite](https://github.com/thsrite) |
 | `AutoDiagnosis` | 自动诊断 | 1.9 | InfinityPacer | [InfinityPacer](https://github.com/InfinityPacer) |
-| `AutoSignIn` | 站点自动签到 | 2.9.15 | thsrite | [thsrite](https://github.com/thsrite) |
+| `AutoSignIn` | 站点自动签到 | 2.9.20 | thsrite | [thsrite](https://github.com/thsrite) |
 | `BrushFlowLowFreq` | 站点刷流（低频版） | 4.3.3 | jxxghp,InfinityPacer | [InfinityPacer](https://github.com/InfinityPacer) |
 | `CloudflareSpeedTest` | Cloudflare IP优选 | 1.5.1 | thsrite | [thsrite](https://github.com/thsrite) |
 | `CustomHosts` | 自定义Hosts | 1.2.2 | thsrite | [thsrite](https://github.com/thsrite) |

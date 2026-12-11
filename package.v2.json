@@ -17,13 +17,14 @@
     "name": "站点自动签到",
     "description": "自动模拟登录、签到站点。",
     "labels": "",
-    "version": "2.9.15",
+    "version": "2.9.20",
     "icon": "signin.png",
     "author": "thsrite",
     "level": 1,
     "v3": false,
     "release": true,
     "history": {
+      "2.9.20": "同步容器内运行版本（2026-12-11 导出）：新增 sunnypt 站点，opencd / u2 站点适配更新",
       "2.9.15": "备份快照 2026-11-07（源码原样，无上游 history 记录）"
     }
   },
