@@ -58,7 +58,7 @@ https://github.com/Enderiose/moviepilot-plugins
 | `SubscribeStatistic` | 订阅下载统计 | 1.6 | thsrite | [thsrite](https://github.com/thsrite) |
 | `TorrentTransfer` | 自动转移做种 | 1.10.3 | jxxghp | [jxxghp](https://github.com/jxxghp) |
 | `TorrentTransferEnhanced` | 转移做种增强 | 0.1 | jxxghp,cancelpt | [cancelpt](https://github.com/cancelpt) |
-| `TrendingShow` | 流行趋势轮播（本地增强） | 1.4 | jxxghp | [jxxghp](https://github.com/jxxghp) |
+| `TrendingShow` | 流行趋势轮播（本地增强） | 1.7 | jxxghp | [jxxghp](https://github.com/jxxghp) |
 | `WeWorkIPPW` | 企微配置IPpw版 | 2.4.2 | suraxiuxiu | [MoviePilot-Plugins](https://github.com/suraxiuxiu/MoviePilot-Plugins) |
 
 ## 目录结构
@@ -75,9 +75,12 @@ moviepilot-plugins/
 
 ## 本地增强的插件
 
-| 插件 ID | 原版 | 增强内容 |
+| 插件 ID | 版本 | 增强内容 |
 |---|---|---|
-| `TrendingShow` | 1.3 | **请求重试 + 离线回退**：TMDB 接口不可达时，用插件数据目录（`/config/plugins/TrendingShow/`）里保存的上一次成功数据渲染仪表板，避免整块变成「无数据」。新增配置：回退开关 / 重试次数（0~5）/ 缓存有效期（天，0=永不过期）。 |
+| `TrendingShow` | 1.4 | **请求重试 + 离线回退**：TMDB 接口不可达时，用插件数据目录（`/config/plugins/TrendingShow/`）里保存的上一次成功数据渲染仪表板，避免整块变成「无数据」。新增配置：回退开关 / 重试次数（0~5）/ 缓存有效期（天，0=永不过期）。 |
+| `TrendingShow` | 1.5 | **背景图尺寸 + 坏图兜底**：原版固定拉 TMDB `original`（单张 2~3 MB、3840×2160，实测加载 3~14 秒），而轮播 10 秒就切走，表现为「图片空白」。改为尺寸可配（`w500`/`w780`/`w1280`/`original`，**默认 `w1280`**）；背景图缺失时回退海报，两者都无则跳过该条目；新增「校验图片可用性」——并发 HEAD（8 线程 / 5 s 超时）检查 TMDB 图片是否真实存在（TMDB 存在 `backdrop_path` 有值但文件 404 的情况），结果内存缓存 1 小时，网络异常放行且不缓存。 |
+| `TrendingShow` | 1.6 | **可选同源图片代理**：图片可改走 `api/v1/system/img/1?imgurl=...&cache=true`，浏览器只请求 MoviePilot（同源），由后端取图并写磁盘缓存，用于绕开本机 DNS/hosts 对 `image.tmdb.org` 的干扰。 |
+| `TrendingShow` | 1.7 | **同源代理默认关闭**：PC 上后端串行取图会让轮播「闪现后空白」，直连反而更快；该开关保留（默认关），需要时可在插件设置里打开。 |
 
 ### 为什么需要它
 
@@ -87,6 +90,12 @@ MoviePilot 的 TMDB 请求最终会失败在代理链路上（`PROXY_HOST` 指�
 
 本版本把「取数失败」与「确实没有数据」区分开：失败时回退缓存，并在日志里留下
 `TMDB 连续 N 次不可达，回退到 <时间> 的缓存数据` 记录，便于事后定位。
+
+> 1.5 的动机是另一个独立问题：TMDB 图片 CDN（BunnyCDN）在不同 edge 上会**间歇性 404**，
+> `backdrop_path` 有值但文件不存在的情况真实存在（实测同一 URL 有时 200、有时 404）。
+> 加上原版固定拉 `original` 大图（单张 2~3 MB），轮播 10 秒就切走 → 整块空白。
+> 因此 1.5 改为 `w1280` + 海报兜底 + HEAD 校验；1.6/1.7 则是在「浏览器直连图片失败」
+> （本机 DNS/hosts 被污染）场景下的可选项。
 
 > 该插件与 MoviePilot 内置的同名插件 ID 相同，安装后会**覆盖内置版本**。
 > 容器重建（`docker compose up` / 换镜像）后需重新安装，或把源码一并 vendor 进镜像。
