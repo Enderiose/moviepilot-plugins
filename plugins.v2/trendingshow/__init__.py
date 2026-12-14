@@ -1,8 +1,10 @@
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 import requests
 
@@ -21,7 +23,7 @@ class TrendingShow(_PluginBase):
     # 插件图标
     plugin_icon = "TrendingShow.jpg"
     # 插件版本
-    plugin_version = "1.4"
+    plugin_version = "1.7"
     # 插件作者
     plugin_author = "jxxghp"
     # 作者主页
@@ -36,17 +38,29 @@ class TrendingShow(_PluginBase):
     _enable: bool = False
     _small_dev_size: str = "small"
     _big_dev_size: str = "large"
+    # 背景图尺寸（TMDB 支持 w500/w780/w1280/original）
+    _image_size: str = "w1280"
     # 离线回退
     _stale_fallback: bool = True
     # 失败重试次数（不含首次）
     _retry_times: int = 2
     # 回退缓存有效期（天），0 = 永不过期
     _cache_days: int = 30
+    # 图片可用性校验（TMDB 偶发 path 存在但文件 404，导致轮播空白）
+    _verify_image: bool = True
+    # 图片走 MoviePilot 同源代理（避开本机 DNS/hosts 对 image.tmdb.org 的干扰）
+    _use_image_proxy: bool = False
 
     # 缓存键
     _CACHE_KEY = "trending_cache"
     # 请求超时（秒）
     _TIMEOUT = 20
+    # 可选图片尺寸
+    _IMAGE_SIZES = ("w500", "w780", "w1280", "original")
+    # 图片校验结果内存缓存（url -> (ok, ts)）
+    _img_ok_cache: Dict[str, Tuple[bool, float]] = {}
+    _img_lock = threading.Lock()
+    _IMG_OK_TTL = 3600
     # 重试间隔（秒）
     _RETRY_DELAY = 1.5
     # 取数锁：仪表板可能被多个客户端并发刷新
@@ -57,6 +71,10 @@ class TrendingShow(_PluginBase):
         self._enable = config.get("enable") or False
         self._small_dev_size = config.get("small_dev_size") or "small"
         self._big_dev_size = config.get("big_dev_size") or "large"
+        image_size = config.get("image_size") or "w1280"
+        self._image_size = image_size if image_size in self._IMAGE_SIZES else "w1280"
+        self._verify_image = config.get("verify_image", True)
+        self._use_image_proxy = config.get("use_image_proxy", False)
         self._stale_fallback = config.get("stale_fallback", True)
         self._retry_times = self._to_int(config.get("retry_times"), 2, 0, 5)
         self._cache_days = self._to_int(config.get("cache_days"), 30, 0, 3650)
@@ -195,6 +213,86 @@ class TrendingShow(_PluginBase):
                 continue
         return medias
 
+    @staticmethod
+    def _pick_image(media: MediaInfo, size: str) -> Optional[str]:
+        """
+        取轮播图地址：优先背景图，缺失时回退海报；并把 TMDB 的 original 尺寸
+        换成指定尺寸（original 单张可达 2~3 MB，仪表板根本用不到）。
+        """
+        for path in (media.backdrop_path, media.poster_path):
+            if not path:
+                continue
+            if "/original/" in path:
+                return path.replace("/original/", f"/{size}/")
+            return path
+        return None
+
+    def _image_ok(self, url: str) -> bool:
+        """
+        HEAD 校验图片是否真实存在。TMDB 偶发 backdrop_path 有值但文件已 404，
+        浏览器拿不到图 → 轮播空白。校验结果缓存 1 小时；校验本身异常时放行（不阻断渲染）。
+        """
+        if not url:
+            return False
+        if not self._verify_image:
+            return True
+        now = time.time()
+        with self._img_lock:
+            hit = self._img_ok_cache.get(url)
+        if hit and now - hit[1] < self._IMG_OK_TTL:
+            return hit[0]
+        ok = True
+        try:
+            resp = requests.head(
+                url,
+                proxies=settings.PROXY or None,
+                timeout=5,
+                headers={"User-Agent": getattr(settings, "NORMAL_USER_AGENT", None) or "MoviePilot"},
+                verify=False,
+            )
+            ok = getattr(resp, "status_code", 0) in (200, 206)
+        except Exception as err:
+            # 网络异常/超时不能当作「坏图」：不写缓存，下次重新校验
+            logger.debug(f"【TrendingShow】图片校验异常（放行）：{url} {err!r}")
+            return True
+        with self._img_lock:
+            if len(self._img_ok_cache) > 500:
+                self._img_ok_cache.clear()
+            self._img_ok_cache[url] = (ok, now)
+        return ok
+
+    def _wrap_url(self, url: str) -> str:
+        """
+        把外网图片改写成 MoviePilot 同源图片代理：
+        - 浏览器只请求 MoviePilot（同源），不再直连 image.tmdb.org
+        - 后端用 settings.PROXY 取图，并写磁盘缓存（cache=true），一次成功即稳定
+        """
+        if not url or not self._use_image_proxy:
+            return url
+        return f"api/v1/system/img/1?imgurl={quote(url, safe='')}&cache=true"
+
+    def _verify_slides(self, candidates: List[Tuple[MediaInfo, str]], size: str) -> List[Tuple[MediaInfo, str]]:
+        """
+        并发校验候选图片，坏图回退到海报；海报也不可用则跳过该条目。
+        """
+        if not self._verify_image or not candidates:
+            return candidates
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            oks = list(pool.map(lambda item: self._image_ok(item[1]), candidates))
+        result: List[Tuple[MediaInfo, str]] = []
+        for (media, src), ok in zip(candidates, oks):
+            if ok:
+                result.append((media, src))
+                continue
+            poster = media.poster_path or ""
+            if "/original/" in poster:
+                poster = poster.replace("/original/", f"/{size}/")
+            if poster and self._image_ok(poster):
+                result.append((media, poster))
+            else:
+                logger.warn(f"【TrendingShow】跳过无可用图片的条目：{media.title}")
+        return result
+
     # ------------------------------------------------------------------ 插件接口
 
     @staticmethod
@@ -272,6 +370,63 @@ class TrendingShow(_PluginBase):
                                                 {"title": "中型", "value": "medium"},
                                                 {"title": "大型", "value": "large"}
                                             ]
+                                        }
+                                    }
+                                ]
+                            }, {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 4
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VSelect',
+                                        'props': {
+                                            'model': 'image_size',
+                                            'label': '背景图尺寸',
+                                            'items': [
+                                                {"title": "w500（最省流量）", "value": "w500"},
+                                                {"title": "w780", "value": "w780"},
+                                                {"title": "w1280（推荐）", "value": "w1280"},
+                                                {"title": "original（原图，最大）", "value": "original"}
+                                            ],
+                                            'hint': 'original 单张可达 2~3 MB，加载慢时轮播会空白',
+                                            'persistent-hint': True,
+                                        }
+                                    }
+                                ]
+                            }, {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 4
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VSwitch',
+                                        'props': {
+                                            'model': 'verify_image',
+                                            'label': '校验图片可用性',
+                                            'hint': 'TMDB 偶发图片 404，开启后坏图自动回退海报，避免轮播空白',
+                                            'persistent-hint': True,
+                                        }
+                                    }
+                                ]
+                            }, {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 4
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VSwitch',
+                                        'props': {
+                                            'model': 'use_image_proxy',
+                                            'label': '图片走 MoviePilot 代理',
+                                            'hint': '浏览器只请求 MoviePilot（同源），由后端取图并缓存；可绕开本机 DNS/hosts 对 image.tmdb.org 的干扰',
+                                            'persistent-hint': True,
                                         }
                                     }
                                 ]
@@ -370,6 +525,9 @@ class TrendingShow(_PluginBase):
             "enable": self._enable,
             "small_dev_size": self._small_dev_size,
             "big_dev_size": self._big_dev_size,
+            "image_size": self._image_size,
+            "verify_image": self._verify_image,
+            "use_image_proxy": self._use_image_proxy,
             "stale_fallback": self._stale_fallback,
             "retry_times": self._retry_times,
             "cache_days": self._cache_days,
@@ -399,7 +557,8 @@ class TrendingShow(_PluginBase):
             "large": {"cols": {"cols": 12, "md": 12}, "height": 500}
         }
 
-        if self.is_mobile(kwargs.get('user_agent')):
+        is_mobile = self.is_mobile(kwargs.get('user_agent') or "")
+        if is_mobile:
             config = size_config.get(self._small_dev_size, size_config["large"])
         else:
             config = size_config.get(self._big_dev_size, size_config["small"])
@@ -416,7 +575,20 @@ class TrendingShow(_PluginBase):
             items, from_cache = self._fetch_items()
         medias = self._to_medias(items)
 
-        if not medias:
+        # 移动端 mini 用更小的图；其余按配置尺寸（默认 w1280，不用 original 大图）
+        image_size = "w500" if (is_mobile and self._small_dev_size == "mini") else self._image_size
+        candidates: List[Tuple[MediaInfo, str]] = []
+        for media in medias:
+            src = self._pick_image(media, image_size)
+            if src:
+                candidates.append((media, src))
+            if len(candidates) >= 12:
+                break
+        slides = self._verify_slides(candidates, image_size)[:10]
+        # 图片改走同源代理（校验用原始 URL，改写放到校验之后）
+        slides = [(media, self._wrap_url(src)) for media, src in slides]
+
+        if not slides:
             elements = [
                 {
                     'component': 'VCard',
@@ -461,9 +633,7 @@ class TrendingShow(_PluginBase):
                                 {
                                     'component': 'VCarouselItem',
                                     'props': {
-                                        'src': media.get_backdrop_image() if (
-                                                self.is_mobile(kwargs.get('user_agent')) and
-                                                self._small_dev_size == "mini") else media.backdrop_path,
+                                        'src': src,
                                         'cover': True,
                                         'position': 'top'
                                     },
@@ -491,7 +661,7 @@ class TrendingShow(_PluginBase):
                                             ]
                                         }
                                     ]
-                                } for media in medias[:10]
+                                } for media, src in slides
                             ]
                         }
                     ]
